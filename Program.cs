@@ -1,4 +1,4 @@
-// TsSiWatch — EDCB 録画後実行用 SI 監視ツール (.NET Framework 4.8)
+﻿// TsSiWatch — EDCB 録画後実行用 SI 監視ツール (.NET Framework 4.8)
 //
 // 使い方:
 //   TsSiWatch.exe <録画.m2ts> [--config <config.json>] [--dry-run] [--quiet]
@@ -256,7 +256,14 @@ namespace TsSiWatch
     internal class SiState
     {
         public string Label = "";
-        public DateTime? TdtTime;
+        // 放送波の時刻 (TDT/TOT の 40bit 時刻) は「素の値」のまま保持する。
+        //   * TDT (0x70) … 建て前は UTC
+        //   * TOT (0x73) … ARIB の運用では JST がそのまま入る
+        // 実際のヘッドエンドはどちらでもないことがあり、決め打ちで +9 すると
+        // UTC+18 (= JST+9) になる事故が起きるので、JST への解釈は
+        // ファイル名の日時が分かる Main 側 (BroadcastJst) で決める。
+        public DateTime? TdtRaw;
+        public int TdtTableId;
         public int PacketSize;
         public long Packets;
         public int CrcErrors;
@@ -488,10 +495,12 @@ namespace TsSiWatch
             long y = yp + k + 1900, m = mp - 1 - k * 12;
             if (m < 1 || m > 12 || d < 1 || d > 31) return;
             if (hh > 23 || mm > 59 || ss > 59) return;
-            DateTime utc;
-            try { utc = new DateTime((int)y, (int)m, (int)d, (int)hh, (int)mm, (int)ss, DateTimeKind.Utc); }
+            DateTime raw;
+            try { raw = new DateTime((int)y, (int)m, (int)d, (int)hh, (int)mm, (int)ss, DateTimeKind.Unspecified); }
             catch { return; }
-            State.TdtTime = utc.AddHours(9); // JST
+            // UTC か JST かはここでは決めない (素のまま保持。解釈は Main の BroadcastJst で行う)
+            State.TdtRaw = raw;
+            State.TdtTableId = s[0];
         }
 
         private void ParseNit(byte[] s, bool actual)
@@ -761,7 +770,8 @@ namespace TsSiWatch
             {
                 var g = new SiState
                 {
-                    TdtTime = state.TdtTime,
+                    TdtRaw = state.TdtRaw,
+                    TdtTableId = state.TdtTableId,
                     PacketSize = state.PacketSize,
                     Packets = state.Packets,
                     CrcErrors = state.CrcErrors
@@ -1468,6 +1478,68 @@ namespace TsSiWatch
             return null;
         }
 
+        /// <summary>
+        /// 放送波の時刻 (TDT/TOT の 40bit 時刻) を JST として解釈する。
+        ///
+        /// 建て前は TOT (0x73) = ローカル時刻 (ARIB では JST がそのまま入る)、
+        /// TDT (0x70) = UTC だが、実際のヘッドエンドは逆だったり、時計自体が
+        /// 数十分〜1 年ずれていたりする。素の値に常に +9 すると、すでに JST で
+        /// 書かれていたストリームで UTC+18 (= UTC+9+9) になってしまう。
+        ///
+        /// そこで「建て前どおり」（TOT は素の値 = JST、TDT は素の値 + 9h = JST）を第一候補にし、
+        /// それがファイル名の日時から見てありえない場合 (= セクションの書き方が逆) だけ
+        /// もう一方の解釈を採る。差が 9h 固定なので、録画長 12h までの番組なら取り違えない。
+        /// </summary>
+        private static DateTime? BroadcastJst(SiState st, DateTime? refJst, out string note)
+        {
+            note = null;
+            if (!st.TdtRaw.HasValue) return null;
+
+            DateTime raw = st.TdtRaw.Value;
+            bool tot = st.TdtTableId == 0x73;
+            DateTime spec = tot ? raw : raw.AddHours(9);        // 建て前どおりの解釈 (JST)
+            DateTime other = tot ? raw.AddHours(9) : raw.AddHours(-9);
+            string specText = tot ? "TOT の素の値 (JST 建て前)" : "TDT の素の値 (UTC 建て前)";
+            string rawText = tot ? "JST" : "UTC";
+            string otherText = tot ? "UTC" : "JST";
+
+            // ファイル名の日時は「録画開始」なので、放送波の時刻は 開始 + 録画長 になるはず。
+            const double lo = -0.25, hi = 12.0;
+
+            if (!refJst.HasValue)
+            {
+                // 基準が無い (ファイル名に日時が無い) ので実行時刻に近いほうを採る。
+                // 録画直後に走るのが普通なので、これでだいたい合う。
+                DateTime now = DateTime.Now;
+                double dSpec = Math.Abs((spec - now).TotalHours);
+                double dOther = Math.Abs((other - now).TotalHours);
+                bool near = Math.Min(dSpec, dOther) <= 3;
+                if (!near) return spec;      // 古いファイルを後から処理しただけかもなので騒がない
+                if (dSpec <= dOther) return spec;
+                note = string.Format(
+                    "放送波の時刻 ({0:yyyy-MM-dd HH:mm}) は {1} ではなく {2} として書かれています (ヘッドエンドの時刻解釈が標準と違います)",
+                    raw, specText, otherText);
+                return other;
+            }
+
+            DateTime rf = refJst.Value;
+            double hSpec = (spec - rf).TotalHours;
+            double hOther = (other - rf).TotalHours;
+
+            if (hSpec >= lo && hSpec <= hi) return spec;      // 建て前どおり (録画長分の差だけ)
+            if (hOther >= lo && hOther <= hi)
+            {
+                note = string.Format(
+                    "放送波の時刻 ({0:yyyy-MM-dd HH:mm}) は {1} ではなく {2} として書かれています (建て前どおりに読むとファイル名の日時と {3:F1}h ずれるため)",
+                    raw, specText, otherText, hSpec);
+                return other;
+            }
+            note = string.Format(
+                "放送波の時刻 ({0:yyyy-MM-dd HH:mm}) がファイル名の日時 ({1:yyyy-MM-dd HH:mm}) と {2:F1}h ずれています (ヘッドエンドの時計異常)。{3} として解釈しました",
+                raw, rf, hSpec, rawText);
+            return spec;
+        }
+
         private static int Main(string[] args)
         {
             try
@@ -1570,36 +1642,35 @@ namespace TsSiWatch
                 // 検知日付は「ファイル名の日時」を第一候補にする。
                 //   * ファイルの更新日時はコピー / 展開 / rclone 移動 / 録画後のリネームで
                 //     簡単に壊れるので使わない。
-                //   * 放送波の時刻 (TDT/TOT) もヘッドエンドによっては数時間〜1年ずれる
-                //     (実測: BS で +9.5h、スカパー!系 DVB-C で約 1 年)。
+                //   * 放送波の時刻 (TDT/TOT) もあてにならない。TDT は UTC 建て前だが
+                //     TOT は JST がそのまま入る運用で、ヘッドエンドによっては
+                //     さらに数時間〜1 年ずれる (実測: BS で +9.5h、DVB-C で約 1 年)。
+                //     素の値に決め打ちで +9 すると UTC+18 になるので、解釈は BroadcastJst に任せる。
                 //   * よって EDCB の命名規則 (…-2026_10_14_23_30.m2ts) から取れた日時を
                 //     採用し、取れないときだけ TDT/TOT、それも無ければ実行時刻にする。
                 DateTime detectTime;
                 DateTime? nameTime = DateFromFileName(input);
+                string bwNote;
+                DateTime? bwJst = BroadcastJst(state, nameTime, out bwNote);
                 if (nameTime.HasValue)
                 {
                     detectTime = nameTime.Value;
-                    if (state.TdtTime.HasValue)
+                    if (bwNote != null)
                     {
-                        double hours = (state.TdtTime.Value - nameTime.Value).TotalHours;
-                        if (Math.Abs(hours) > 3)
-                        {
-                            string w = string.Format(
-                                "[注意] 放送波の時刻 ({0:yyyy-MM-dd HH:mm}) がファイル名の日時 ({1:yyyy-MM-dd HH:mm}) と {2:F1} 時間ずれています (ヘッドエンドの時計異常)。検知日付はファイル名を採用します",
-                                state.TdtTime.Value, nameTime.Value, hours);
-                            Console.Error.WriteLine(w);
-                            Log.Write(w);
-                        }
+                        string w = "[注意] " + bwNote + "。検知日付はファイル名を採用します";
+                        Console.Error.WriteLine(w);
+                        Log.Write(w);
                     }
                 }
-                else if (state.TdtTime.HasValue)
+                else if (bwJst.HasValue)
                 {
-                    detectTime = state.TdtTime.Value;
+                    detectTime = bwJst.Value;
                     string w = string.Format(
                         "[注意] ファイル名に日時が無いため放送波の時刻 ({0:yyyy-MM-dd HH:mm}) を使用します (ヘッドエンドによっては狂います)",
-                        state.TdtTime.Value);
+                        bwJst.Value);
                     Console.Error.WriteLine(w);
                     Log.Write(w);
+                    if (bwNote != null) { Console.Error.WriteLine("[注意] " + bwNote); Log.Write("[注意] " + bwNote); }
                 }
                 else
                 {
